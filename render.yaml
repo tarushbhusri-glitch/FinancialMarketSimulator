@@ -3,14 +3,19 @@ services:
     name: financial-trading-system-simulator
     runtime: node
     plan: free            # fine for testing; for a live event use a paid instance + a persistent disk
-    buildCommand: echo "no build step, zero dependencies"
+    buildCommand: npm ci --omit=dev   # installs argon2 (used to hash the admin passcode)
     startCommand: node server.js
     healthCheckPath: /healthz
     envVars:
-      # REQUIRED: set a strong admin passcode in the Render dashboard (Environment tab).
-      # It is deliberately NOT stored in this file, so it never lands in your git repo.
-      # If you leave it unset, the server generates a random passcode at boot and
+      # Admin passcode. PREFERRED: set ADMIN_PASS_HASH to an argon2id hash made with
+      #   node scripts/hash-password.js
+      # so the plaintext passcode is never stored on the host at all.
+      # ALTERNATIVE: set ADMIN_PASS (plaintext); it is hashed with argon2id at boot
+      # and the plaintext is dropped from memory. Neither is stored in this file.
+      # If neither is set, the server generates a random passcode at boot and
       # prints it once to the service logs.
+      - key: ADMIN_PASS_HASH
+        sync: false
       - key: ADMIN_PASS
         sync: false
       # Keep this at 0. Players must enter their team passcode (shown in the admin

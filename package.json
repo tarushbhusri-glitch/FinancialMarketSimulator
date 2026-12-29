@@ -4,12 +4,16 @@
   "description": "Financial Trading System Simulator. Hedge fund trading simulation for teams: equities, options, futures, swaps and CDS across a live 7-round session.",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "hash-password": "node scripts/hash-password.js"
   },
   "engines": {
     "node": ">=18"
   },
-  "dependencies": {},
+  "dependencies": {
+    "argon2": "^0.45.3"
+  },
   "private": true,
   "author": "Tarush Bhusri",
   "license": "UNLICENSED"
