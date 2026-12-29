@@ -268,18 +268,42 @@ const usd=n=>(n<0?'-':'')+'$'+Math.abs(n).toLocaleString('en-US',{maximumFractio
 const cls=n=>n>0?'up':n<0?'dn':'dim';
 const sgn=n=>(n>0?'+':'')+fmt(n);
 
+/* The passcode is sent once (header) and checked server-side with argon2id; the
+   server answers with a session token, which is all the console keeps. */
+let TOK=sessionStorage.getItem('mcc_admin_tok')||'', TICK=null;
+sessionStorage.removeItem('mcc_pass');           // older builds kept the plaintext passcode here
+function authHeaders(){
+  const h={'Content-Type':'application/json'};
+  if(TOK) h['X-Admin-Token']=TOK; else if(P) h['X-Admin-Pass']=P;
+  return h;
+}
+async function post(path,body){
+  return fetch(path,{method:'POST',headers:authHeaders(),body:JSON.stringify(body||{})});
+}
 async function call(a,extra){
-  const r=await fetch('/api/admin',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pass:P,action:a,...(extra||{})})});
-  return r.json();
+  let d; try{ d=await (await post('/api/admin',{action:a,...(extra||{})})).json(); }
+  catch(e){ return {ok:false,msg:'Connection lost.'}; }
+  if(d.adminToken){ TOK=d.adminToken; P=''; sessionStorage.setItem('mcc_admin_tok',TOK); }
+  if(d.authRequired && TOK){ TOK=''; sessionStorage.removeItem('mcc_admin_tok'); showGate(); }
+  return d;
+}
+function showGate(){
+  if(TICK){clearInterval(TICK);TICK=null;}
+  document.getElementById('gate').style.display='';
 }
 async function gate(){
-  P=document.getElementById('gp').value;
+  P=document.getElementById('gp').value; TOK='';
   const d=await call('');
-  if(!d.ok){document.getElementById('gerr').style.display='block';return;}
-  sessionStorage.setItem('mcc_pass',P);
+  if(!d.ok){const e=document.getElementById('gerr');e.textContent=d.rateLimited?d.msg:'Incorrect passcode.';e.style.display='block';return;}
+  document.getElementById('gp').value=''; document.getElementById('gerr').style.display='none';
   document.getElementById('gate').style.display='none';
-  D=d;draw();setInterval(tick,2000);
+  D=d;draw(); if(!TICK) TICK=setInterval(tick,2000);
+}
+async function resume(){
+  const d=await call('');
+  if(!d.ok) return;
+  document.getElementById('gate').style.display='none';
+  D=d;draw(); if(!TICK) TICK=setInterval(tick,2000);
 }
 async function tick(){const d=await call('');if(d.ok){D=d;draw();}}
 // must forward extra params: campaign, news mode and round swaps all rely on them
@@ -287,8 +311,7 @@ async function act(a,x){const d=await call(a,x);if(d.ok){D=d;draw();}}
 async function setLen(){const m=Number(document.getElementById('rl').value)||5;
   const d=await call('length',{secs:m*60});if(d.ok){D=d;draw();}}
 async function exportCsv(){
-  const r=await fetch('/api/export',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pass:P})});
+  const r=await post('/api/export',{});
   const txt=await r.text();
   if(!txt.startsWith('Rank,')){ alert(txt||'Export denied.'); return; }
   const url=URL.createObjectURL(new Blob([txt],{type:'text/csv'}));
@@ -314,8 +337,7 @@ function copyPasscodes(){
 }
 
 async function backup(){
-  const r=await fetch('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pass:P})});
+  const r=await post('/api/backup',{});
   const d=await r.json();
   if(!d.ok){alert('Backup failed.');return;}
   const url=URL.createObjectURL(new Blob([JSON.stringify(d)],{type:'application/json'}));
@@ -327,9 +349,8 @@ async function restore(input){
   const f=input.files[0]; if(!f)return;
   if(!confirm('Restore this backup? Every current book is replaced.')){input.value='';return;}
   const txt=await f.text(); input.value='';
-  const r=await fetch('/api/restore',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({pass:P,data:txt})});
-  const d=await r.json();
+  const r=await post('/api/restore',{data:txt});
+  let d; try{ d=await r.json(); }catch(e){ d={ok:false,msg:r.status===413?'That backup file is too large.':'Restore failed.'}; }
   alert(d.msg||(d.ok?'Restored.':'Restore failed.'));
   if(d.ok) tick();
 }
@@ -426,7 +447,7 @@ function draw(){
   // campaign picker
   const cs=document.getElementById('camp');
   if(cs.options.length!==(D.campaigns||[]).length){
-    cs.innerHTML=(D.campaigns||[]).map(c=>`<option value="${c.id}">${c.name}</option>`).join('');
+    cs.innerHTML=(D.campaigns||[]).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
   }
   // don't yank the value while the facilitator has the list open
   if(document.activeElement!==cs) cs.value=D.campaignId||'CLASSIC';
@@ -440,8 +461,8 @@ function draw(){
       return `<tr style="cursor:${played?'default':'pointer'};opacity:${played?0.45:1}"
         ${played?'':`onclick="swapRound(${r.idx})"`}>
         <td class="dim" style="width:34px">R${r.idx+1}</td>
-        <td>${now?'<span class="up">▶ </span>':''}${r.name||r.id}</td>
-        <td class="dim" style="text-align:right;font-size:10px">${(r.cat||'').toUpperCase()}</td></tr>`;
+        <td>${now?'<span class="up">▶ </span>':''}${esc(r.name||r.id)}</td>
+        <td class="dim" style="text-align:right;font-size:10px">${esc((r.cat||'').toUpperCase())}</td></tr>`;
     }).join('')+`</tbody>`;
 
   // news asymmetry
@@ -519,8 +540,8 @@ function draw(){
       <td><b class="${i===0?'up':''}">${fmt(s.total,1)}</b></td></tr>`).join('')+`</tbody>`;
 
   document.getElementById('news').innerHTML=D.news.length
-    ? D.news.slice(0,2).map(n=>`<div class="nx"><div class="r">ROUND ${n.round}</div><h4>${n.headline}</h4>
-        <p class="dim" style="font-size:11px">${n.body}</p></div>`).join('')
+    ? D.news.slice(0,2).map(n=>`<div class="nx"><div class="r">ROUND ${n.round}</div><h4>${esc(n.headline)}</h4>
+        <p class="dim" style="font-size:11px">${esc(n.body)}</p></div>`).join('')
     : '<div class="pb dim">No news released yet.</div>';
 
   document.getElementById('log').innerHTML=D.log.map(l=>
@@ -528,6 +549,5 @@ function draw(){
     ||'<div class="pb dim">No trades yet.</div>';
 }
 
-const sp=sessionStorage.getItem('mcc_pass');
-if(sp){document.getElementById('gp').value=sp;gate();}
+if(TOK) resume();
 </script></body></html>

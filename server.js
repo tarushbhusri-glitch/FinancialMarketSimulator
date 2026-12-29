@@ -21,19 +21,41 @@ const crypto = require('crypto');
 const { SCENARIOS, CAMPAIGNS, NOISE, hintsFor } = require('./scenarios.js');
 const SCEN = Object.fromEntries(SCENARIOS.map(s=>[s.id,s]));
 
+const SEC = require('./security.js');
+const { own, safeEqual, sha256, RateLimiter, FailTracker } = SEC;
+
 const PORT        = process.env.PORT || 8080;
 
-/* Admin passcode. Never ship a guessable default: if ADMIN_PASS is missing, or is
-   still one of the well-known placeholder values, generate a strong random one at
-   boot and print it to the log so the facilitator can read it from the host
-   dashboard. Set ADMIN_PASS in the environment to choose your own. */
+/* Admin passcode. Only an argon2id hash is ever kept, never the plaintext.
+   Preferred: ADMIN_PASS_HASH = an argon2id hash (make one with
+   `node scripts/hash-password.js`). Fallback: ADMIN_PASS (plaintext) is hashed
+   with argon2id at boot and the plaintext is dropped from memory.
+   Never ship a guessable default: if neither is usable, or ADMIN_PASS is a
+   well-known placeholder, a strong random passcode is generated at boot and
+   printed once to the server log so the facilitator can read it from the host
+   dashboard. */
 const WEAK_PASS = new Set(['','simulator','changeme','password','admin','123456']);
-let ADMIN_PASS = process.env.ADMIN_PASS || '';
-let ADMIN_PASS_GENERATED = false;
-if(WEAK_PASS.has(String(ADMIN_PASS).toLowerCase())){
-  ADMIN_PASS = crypto.randomBytes(9).toString('base64').replace(/[^A-Za-z0-9]/g,'').slice(0,12) || 'set-ADMIN_PASS';
-  ADMIN_PASS_GENERATED = true;
-}
+let ADMIN_PASS_GENERATED = '';          // the generated passcode, only to print it once at boot
+let ADMIN_VERIFIER = null;              // {kind, hash|salt+dk}
+let ADMIN_SOURCE = '';
+const ADMIN_READY = (async ()=>{
+  const envHash = (process.env.ADMIN_PASS_HASH || '').trim();
+  let plain = process.env.ADMIN_PASS || '';
+  delete process.env.ADMIN_PASS;        // do not keep the plaintext lying around in env
+  if(envHash){
+    try{ ADMIN_VERIFIER = await SEC.makeVerifier({ hash: envHash }); ADMIN_SOURCE = 'ADMIN_PASS_HASH, argon2id'; return; }
+    catch(e){ console.error('  ERROR: ' + e.message + '. Falling back to ADMIN_PASS / a generated passcode.'); }
+  }
+  if(WEAK_PASS.has(String(plain).toLowerCase())){
+    plain = crypto.randomBytes(9).toString('base64').replace(/[^A-Za-z0-9]/g,'').slice(0,12) || crypto.randomBytes(8).toString('hex');
+    ADMIN_PASS_GENERATED = plain;
+  }
+  ADMIN_VERIFIER = await SEC.makeVerifier({ plain });
+  ADMIN_SOURCE = ADMIN_PASS_GENERATED ? 'generated' : 'ADMIN_PASS, hashed at boot';
+  plain = '';
+  if(!SEC.ARGON2_AVAILABLE)
+    console.error('  WARNING: the argon2 package is not installed (run `npm install`). The admin passcode is held as an scrypt digest until it is.');
+})();
 
 /* Players must present their team passcode to take a seat, so nobody can wander
    into another team book or squat its seats. Set ALLOW_OPEN_JOIN=1 to restore the
@@ -45,7 +67,7 @@ function genId(){ return crypto.randomBytes(8).toString('hex'); }
 
 const NUM_TEAMS   = 17;
 const START_CAP   = 100_000_000;      // $100mm per fund
-const SAVE_FILE   = path.join(__dirname, 'gamestate.json');
+const SAVE_FILE   = process.env.STATE_FILE || path.join(__dirname, 'gamestate.json');
 
 /* ------------------------------------------------------------
    MATH — Black-Scholes
@@ -501,9 +523,9 @@ function capabilities(t, seat){
 }
 
 function auth(q){
-  const t = S.teams[String(q.code||'').toUpperCase()];
+  const t = own(S.teams, String(q.code||'').toUpperCase());
   if(!t) return {err:'Invalid team code'};
-  const s = (t.seats||{})[q.token];
+  const s = typeof q.token === 'string' ? own(t.seats, q.token) : undefined;
   if(!s) return {err:'Your seat is no longer active. Log in again.'};
   s.lastSeen = Date.now();
   t.lastSeen = Date.now();
@@ -714,7 +736,7 @@ function checkLimits(t, a){
    ------------------------------------------------------------ */
 function executeTrade(team, instId, qty){
   if(S.phase!=='open') return {ok:false, msg:'Market is closed.'};
-  const inst = S.book[instId];
+  const inst = own(S.book, instId);
   if(!inst) return {ok:false, msg:'Unknown instrument.'};
   qty = Math.round(Number(qty));
   if(!qty || !isFinite(qty)) return {ok:false, msg:'Invalid quantity.'};
@@ -772,7 +794,7 @@ function executeTrade(team, instId, qty){
    Risk can hold anything, but a hold lapses so it cannot jam a round.
    ------------------------------------------------------------ */
 function ticketNotional(t, inst, qty){
-  const i = S.book[inst];
+  const i = own(S.book, inst);
   if(!i) return 0;
   return Math.abs(i.px * qty * i.mult);
 }
@@ -792,7 +814,7 @@ function ideaView(t){
 }
 
 function submitIdea(t, seat, cap, inst, qty, thesis){
-  if(!S.book[inst]) return {ok:false, msg:'Unknown instrument.'};
+  if(!own(S.book, inst)) return {ok:false, msg:'Unknown instrument.'};
   qty = Math.round(Number(qty));
   if(!qty || !isFinite(qty)) return {ok:false, msg:'Enter a quantity.'};
   if(!thesis || String(thesis).trim().length < 15)
@@ -1355,10 +1377,23 @@ function scoreTeam(t){
 /* ------------------------------------------------------------
    HTTP
    ------------------------------------------------------------ */
-function send(res, code, body, type='application/json'){
-  res.writeHead(code, {'Content-Type':type, 'Cache-Control':'no-store',
-                       'X-Content-Type-Options':'nosniff'});
+/* Sent with every response. The pages are never meant to be framed, so
+   clickjacking is ruled out; referrers never leak a URL to third parties. */
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "frame-ancestors 'none'",
+  'Cross-Origin-Opener-Policy': 'same-origin'
+};
+function send(res, code, body, type='application/json', extra){
+  if(res.headersSent) return;
+  res.writeHead(code, {'Content-Type':type, 'Cache-Control':'no-store', ...SECURITY_HEADERS, ...(extra||{})});
   res.end(type==='application/json' ? JSON.stringify(body) : body);
+}
+function tooMany(res, retryAfter, msg){
+  send(res, 429, {ok:false, rateLimited:true, msg: msg || 'Too many requests. Slow down a moment.'},
+       'application/json', {'Retry-After': String(retryAfter||1)});
 }
 function file(res, name, type){
   fs.readFile(path.join(__dirname,name),(e,d)=> e? send(res,404,'not found','text/plain')
@@ -1366,47 +1401,132 @@ function file(res, name, type){
 }
 
 /* ------------------------------------------------------------
-   RATE LIMITING + ADMIN AUTH  (per-IP, in-memory)
-   Only FAILED attempts are throttled, so a room full of students behind one
-   shared IP is never locked out of normal play, while password guessing and
-   seat-flooding are stopped.
+   RATE LIMITING + AUTH  (per-IP / per-seat, in-memory, single instance)
+   Login-style checks (admin passcode, team passcode) throttle FAILED attempts
+   with an exponential lockout, so a room full of students behind one shared IP
+   is never locked out of normal play. A general per-IP ceiling and a per-seat
+   ceiling stop floods. Limits can be tuned with env vars, see README.
    ------------------------------------------------------------ */
-const adminFails = new Map();   // ip -> {n, until}
-const joinFails  = new Map();   // ip -> {n, until}
-function tooMany(map, ip){ const e = map.get(ip); return !!(e && e.until > Date.now()); }
-function noteFail(map, ip, max, cooldownMs){
-  const e = map.get(ip) || {n:0, until:0};
-  e.n++; if(e.n >= max){ e.until = Date.now()+cooldownMs; e.n = 0; }
-  map.set(ip, e);
+const envInt = (k, d) => { const n = parseInt(process.env[k], 10); return n > 0 ? n : d; };
+const ipLimiter     = new RateLimiter({ limit: envInt('RATE_LIMIT_IP_PER_10S', 3000), windowMs: 10000 });
+const seatLimiter   = new RateLimiter({ limit: envInt('RATE_LIMIT_SEAT_PER_10S', 60), windowMs: 10000 });
+const verifyLimiter = new RateLimiter({ limit: 20, windowMs: 10000 });            // argon2 checks, all IPs together
+const adminFails    = new FailTracker({ max: 10, windowMs: 60000, baseMs: 60000, maxMs: 15*60000 }); // per IP
+const joinFails     = new FailTracker({ max: 30, windowMs: 60000, baseMs: 60000, maxMs: 10*60000 }); // per IP
+const teamFails     = new FailTracker({ max: 60, windowMs: 60000, baseMs: 30000, maxMs: 5*60000 });  // per team code
+
+/* Admin sessions: after one argon2id check the console gets a random session
+   token (sent back in the X-Admin-Token header) so the passcode is not
+   re-sent and re-hashed on every 2-second refresh. Only sha256(token) is kept. */
+const ADMIN_SESSION_IDLE_MS = 12*60*60*1000;
+const adminSessions = new Map();     // sha256(token) -> expiry
+function newAdminSession(){
+  const tok = crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  for(const [k,exp] of adminSessions) if(exp < now) adminSessions.delete(k);
+  while(adminSessions.size >= 50) adminSessions.delete(adminSessions.keys().next().value);
+  adminSessions.set(sha256(tok), now + ADMIN_SESSION_IDLE_MS);
+  return tok;
 }
-function clearFail(map, ip){ map.delete(ip); }
-function adminGate(q, ip){                     // null = OK, else an error object to return
-  if(tooMany(adminFails, ip)) return {ok:false, msg:'Too many attempts. Wait a minute and try again.'};
-  if(q.pass !== ADMIN_PASS){ noteFail(adminFails, ip, 10, 60000); return {ok:false, msg:'Bad passcode'}; }
-  clearFail(adminFails, ip);
-  return null;
+function adminSessionOk(tok, touch=true){
+  if(typeof tok !== 'string' || !/^[0-9a-f]{64}$/.test(tok)) return false;
+  const k = sha256(tok), exp = adminSessions.get(k);
+  if(!exp || exp < Date.now()){ adminSessions.delete(k); return false; }
+  if(touch) adminSessions.set(k, Date.now() + ADMIN_SESSION_IDLE_MS);
+  return true;
 }
-function clientIp(req){
-  const xf = (req.headers['x-forwarded-for']||'').split(',')[0].trim();
-  return xf || (req.socket && req.socket.remoteAddress) || 'unknown';
+async function adminAuth(q, ip){
+  if(adminSessionOk(q.adminToken)) return {ok:true};
+  const pass = typeof q.pass === 'string' ? q.pass : '';
+  if(!pass) return {status:401, body:{ok:false, authRequired:true, msg:'Admin sign-in required.'}};
+  const locked = adminFails.locked(ip);
+  if(locked) return {status:429, retryAfter:locked,
+                     body:{ok:false, rateLimited:true, msg:'Too many attempts. Wait a minute and try again.'}};
+  const g = verifyLimiter.hit('all');
+  if(!g.ok) return {status:429, retryAfter:g.retryAfter, body:{ok:false, rateLimited:true, msg:'Busy. Try again in a few seconds.'}};
+  await ADMIN_READY;
+  if(!(await SEC.verifyPassword(ADMIN_VERIFIER, pass))){
+    const l = adminFails.fail(ip);
+    return l ? {status:429, retryAfter:l, body:{ok:false, rateLimited:true, msg:'Too many attempts. Wait a minute and try again.'}}
+             : {status:401, body:{ok:false, authRequired:true, msg:'Bad passcode'}};
+  }
+  adminFails.clear(ip);
+  return {ok:true, token:newAdminSession()};
+}
+const ADMIN_ROUTES = new Set(['/api/admin','/api/backup','/api/restore','/api/export']);
+const SEAT_ROUTES  = new Set(['/api/state','/api/seat','/api/trade','/api/idea','/api/idea-action','/api/memo','/api/task','/api/join']);
+
+/* Request bodies are small JSON. A restore upload may be large, but only from
+   a signed-in admin session (checked from the header before the body is read). */
+const BODY_LIMIT = 128*1024;
+const RESTORE_LIMIT_DEFAULT = 1e6, RESTORE_LIMIT_SESSION = 25*1024*1024;
+const CRED_FIELDS = ['token','pass','secret','adminToken'];
+function headerCreds(d, h){
+  const pick = k => (typeof h[k] === 'string' && h[k]) ? h[k] : null;
+  if(pick('x-seat-token'))  d.token = pick('x-seat-token');
+  if(pick('x-admin-token')) d.adminToken = pick('x-admin-token');
+  if(pick('x-admin-pass'))  d.pass = pick('x-admin-pass');
+  return d;
 }
 
 const server = http.createServer((req,res)=>{
-  const u = new URL(req.url,'http://x');
+  req.on('error', ()=>{});
+  let u; try{ u = new URL(req.url,'http://x'); }catch(e){ return send(res,400,{ok:false,msg:'Bad request'}); }
+  const ip = SEC.clientIp(req);
+  const lim = ipLimiter.hit(ip);
+  if(!lim.ok) return tooMany(res, lim.retryAfter);
+
+  // Credentials never ride in the URL (URLs end up in proxy and host logs).
   const q = Object.fromEntries(u.searchParams);
-  const ip = clientIp(req);
+  for(const k of CRED_FIELDS) delete q[k];
 
   if(req.method==='POST'){
-    let body=''; req.on('data',c=>{ body+=c; if(body.length>1e6) req.destroy(); });
-    req.on('end',()=>{ let d={}; try{ d=JSON.parse(body||'{}'); }catch(e){} handle(u.pathname,{...q,...d},res,ip); });
+    const max = u.pathname==='/api/restore'
+      ? (adminSessionOk(req.headers['x-admin-token'], false) ? RESTORE_LIMIT_SESSION : RESTORE_LIMIT_DEFAULT)
+      : BODY_LIMIT;
+    const chunks=[]; let size=0, aborted=false;
+    req.on('data',c=>{
+      if(aborted) return;
+      size += c.length;
+      if(size > max){
+        aborted = true;
+        res.on('finish', ()=>req.destroy());
+        return send(res,413,{ok:false,msg:'Request too large.'},'application/json',{'Connection':'close'});
+      }
+      chunks.push(c);
+    });
+    req.on('end',()=>{
+      if(aborted) return;
+      let d={}; try{ d=JSON.parse(Buffer.concat(chunks).toString('utf8')||'{}'); }catch(e){}
+      if(!d || typeof d!=='object' || Array.isArray(d)) d={};
+      handle(u.pathname, headerCreds({...q,...d}, req.headers), res, ip);
+    });
     return;
   }
-  handle(u.pathname,q,res,ip);
+  handle(u.pathname, headerCreds(q, req.headers), res, ip);
 });
 
-function handle(p, q, res, ip){
+function handle(p, q, res, ip, admin){
   // auto-close round on timer
   if(S.phase==='open' && S.roundEndsAt && Date.now()>S.roundEndsAt) S.phase='closed';
+
+  // Admin routes: the role is checked here, on the server, before any of them runs.
+  if(ADMIN_ROUTES.has(p) && !admin){
+    adminAuth(q, ip).then(a=>{
+      if(!a.ok){
+        const extra = a.retryAfter ? {'Retry-After':String(a.retryAfter)} : undefined;
+        return p==='/api/export' ? send(res, a.status, a.body.msg, 'text/plain', extra)
+                                 : send(res, a.status, a.body, 'application/json', extra);
+      }
+      handle(p, q, res, ip, {token:a.token});
+    }).catch(()=>send(res,500,{ok:false,msg:'Server error'}));
+    return;
+  }
+  // Per-seat ceiling, keyed on the seat token (well-formed tokens only).
+  if(SEAT_ROUTES.has(p) && typeof q.token==='string' && /^[0-9a-f]{48}$/.test(q.token)){
+    const s = seatLimiter.hit(q.token);
+    if(!s.ok) return tooMany(res, s.retryAfter);
+  }
 
   switch(p){
     case '/':          return file(res,'terminal.html','text/html');
@@ -1504,7 +1624,7 @@ function handle(p, q, res, ip){
 
     /* Seat availability, so the login screen can grey out full roles */
     case '/api/roles': {
-      const t = S.teams[String(q.code||'').toUpperCase()];
+      const t = own(S.teams, String(q.code||'').toUpperCase());
       const taken = t ? seatCounts(t) : {};
       return send(res,200,{ ok:!!t, teamName: t?t.name:'', seatsPerTeam:SEATS_PER_TEAM,
         threshold: APPROVAL_THRESHOLD,
@@ -1514,19 +1634,20 @@ function handle(p, q, res, ip){
     }
 
     case '/api/join': {
-      if(tooMany(joinFails, ip))
-        return send(res,200,{ok:false,msg:'Too many failed attempts from here. Wait a minute.'});
-      const t = S.teams[String(q.code||'').toUpperCase()];
-      if(!t){ noteFail(joinFails, ip, 30, 60000); return send(res,200,{ok:false,msg:'Invalid team code'}); }
+      const lockedIp = joinFails.locked(ip);
+      if(lockedIp) return tooMany(res, lockedIp, 'Too many failed attempts from here. Wait a minute.');
+      const t = own(S.teams, String(q.code||'').toUpperCase());
+      if(!t){ joinFails.fail(ip); return send(res,200,{ok:false,msg:'Invalid team code'}); }
       if(t.bot) return send(res,200,{ok:false,msg:'That code is running as a demo fund.'});
 
       // Resume an existing seat after a refresh or a sign-out: no passcode needed,
       // you keep your seat and your book. But once the facilitator has ENDED the
       // game, the old seat is not resumed and the next login starts fresh.
-      if(q.token && t.seats[q.token]){
+      const resumeSeat = typeof q.token==='string' ? own(t.seats, q.token) : undefined;
+      if(resumeSeat){
         if(S.phase === 'ended')
           return send(res,200,{ok:false, msg:'The game has ended. Log in to join the new game.', ended:true});
-        const s = t.seats[q.token];
+        const s = resumeSeat;
         if(q.person) s.person = String(q.person).slice(0,32);
         s.lastSeen = Date.now();
         const c = capabilities(t, s);
@@ -1537,9 +1658,14 @@ function handle(p, q, res, ip){
 
       // A brand-new seat needs the team passcode (unless open-join is enabled).
       if(!ALLOW_OPEN_JOIN){
-        const sec = String(q.secret||'').trim().toUpperCase();
-        if(sec !== String(t.teamSecret||'').toUpperCase()){
-          noteFail(joinFails, ip, 30, 60000);
+        // Team passcodes are short by design (read out by the facilitator), so
+        // guessing is throttled per IP and per team, and compared in constant time.
+        const lockedTeam = teamFails.locked(t.code);
+        if(lockedTeam) return tooMany(res, lockedTeam,
+          `Too many wrong passcodes for ${t.code}. Wait a moment, then try again.`);
+        const sec = String(q.secret||'').trim().toUpperCase().slice(0,64);
+        if(!safeEqual(sec, String(t.teamSecret||'').toUpperCase())){
+          joinFails.fail(ip); teamFails.fail(t.code);
           return send(res,200,{ok:false, msg:'Wrong team passcode. Ask your facilitator for the team passcode.'});
         }
       }
@@ -1547,6 +1673,7 @@ function handle(p, q, res, ip){
       // one person may hold several seats
       let want = q.roles || (q.role ? [q.role] : []);
       if(!Array.isArray(want)) want = [want];
+      want = want.slice(0, 32);
       want = [...new Set(want.map(r=>String(r).toUpperCase()).filter(r=>ROLES[r]))];
       if(!want.length) return send(res,200,{ok:false,msg:'Pick at least one desk role.'});
 
@@ -1692,8 +1819,6 @@ function handle(p, q, res, ip){
 
     /* ---- admin ---- */
     case '/api/admin': {
-      const gate = adminGate(q, ip);
-      if(gate) return send(res,200,gate);
       const act = q.action;
       if(act==='next')      advanceRound();
       if(act==='open')    { S.phase='open';   S.roundEndsAt = Date.now()+S.roundLengthSec*1000; }
@@ -1704,10 +1829,10 @@ function handle(p, q, res, ip){
       if(act==='end')       endGame();
       if(act==='reset')   { S = freshState(); }
       // clears every seat on a team; the book is kept, people log back in
-      if(act==='release') { const rt=S.teams[String(q.team||'').toUpperCase()];
+      if(act==='release') { const rt=own(S.teams, String(q.team||'').toUpperCase());
                             if(rt){ rt.seats={}; } }
       // frees one named seat, e.g. someone left with the tab open
-      if(act==='releaseseat'){ const rt=S.teams[String(q.team||'').toUpperCase()];
+      if(act==='releaseseat'){ const rt=own(S.teams, String(q.team||'').toUpperCase());
                             if(rt) for(const [tok,s] of Object.entries(rt.seats||{}))
                               if(s.person===q.person) delete rt.seats[tok]; }
       if(act==='beginner')  S.beginner = !S.beginner;
@@ -1731,7 +1856,7 @@ function handle(p, q, res, ip){
                             if(!S.round) S.rounds = buildRounds('random'); }
       if(act==='setround'){ // facilitator hand-picks the next event
                             const idx = Math.max(0, Math.min(MAX_ROUNDS-1, Number(q.idx)||S.round));
-                            if(SCEN[q.scenario]){ S.rounds = (S.rounds||[]).slice();
+                            if(own(SCEN, q.scenario)){ S.rounds = (S.rounds||[]).slice();
                                                   S.rounds[idx] = q.scenario; S.mode='manual'; } }
       // write a headline yourself and choose exactly who receives it
       if(act==='push'){
@@ -1754,7 +1879,8 @@ function handle(p, q, res, ip){
                                S.teams[c] = freshTeam(c); }
       save();
       return send(res,200,{
-        ok:true, gameId:S.gameId, phase:S.phase, round:S.round, maxRounds:MAX_ROUNDS,
+        ok:true, adminToken: admin.token || undefined,
+        gameId:S.gameId, phase:S.phase, round:S.round, maxRounds:MAX_ROUNDS,
         demoFilled, demoActive: Object.values(S.teams).some(t=>t.bot),
         beginner: !!S.beginner,
         people: Object.values(S.teams).filter(t=>!t.bot).flatMap(t=>
@@ -1809,12 +1935,10 @@ function handle(p, q, res, ip){
     /* Full session snapshot. Free hosts recycle containers without warning, so
        this is the recovery path: download before you start, upload to rebuild. */
     case '/api/backup': {
-      const g = adminGate(q, ip); if(g) return send(res,200,g);
       return send(res,200,{ok:true, savedAt:Date.now(), state:S, market:M, seed});
     }
 
     case '/api/restore': {
-      const g = adminGate(q, ip); if(g) return send(res,200,g);
       try{
         const d = typeof q.data==='string' ? JSON.parse(q.data) : q.data;
         if(!d || !d.state || !d.state.teams) throw new Error('bad payload');
@@ -1830,7 +1954,6 @@ function handle(p, q, res, ip){
     }
 
     case '/api/export': {
-      const g = adminGate(q, ip); if(g) return send(res,200,g.msg,'text/plain');
       const rows = [['Rank','Code','Team','Final NAV','Return %','Sharpe','Max DD %','Breaches','Trades',
                      'P&L (40)','Sharpe (25)','Risk (20)','Memo (15)','TOTAL (100)']];
       Object.values(S.teams).filter(t=>t.joined).map(t=>({code:t.code,name:t.name,...scoreTeam(t)}))
@@ -1838,7 +1961,8 @@ function handle(p, q, res, ip){
         .forEach((s,i)=>rows.push([i+1,s.code,s.name,Math.round(s.nav),(s.ret*100).toFixed(2),
           s.sharpe.toFixed(2),(s.maxDD*100).toFixed(2),s.breachCount,s.trades,
           s.sPnl.toFixed(1),s.sSharpe.toFixed(1),s.sRisk.toFixed(1),s.sMemo.toFixed(1),s.total.toFixed(1)]));
-      return send(res,200,rows.map(r=>r.join(',')).join('\n'),'text/csv');
+      // Team names are typed by players: every cell is quoted and formula-neutralised.
+      return send(res,200,rows.map(SEC.csvRow).join('\n'),'text/csv; charset=utf-8');
     }
   }
   send(res,404,{ok:false,msg:'not found'});
@@ -1891,11 +2015,14 @@ server.listen(PORT, '0.0.0.0', ()=>{
   console.log('  \u00A9 %s %s. All rights reserved.\n', '2026', 'Tarush Bhusri');
   console.log(`  Team terminals :  ${base}/`);
   console.log(`  Admin console  :  ${base}/admin`);
-  if(ADMIN_PASS_GENERATED){
-    console.log(`  Admin passcode :  ${ADMIN_PASS}   <-- GENERATED. Set ADMIN_PASS to choose your own.\n`);
-  } else {
-    console.log('  Admin passcode :  (from the ADMIN_PASS environment variable)\n');
-  }
+  ADMIN_READY.then(()=>{
+    if(ADMIN_PASS_GENERATED){
+      console.log(`  Admin passcode :  ${ADMIN_PASS_GENERATED}   <-- GENERATED. Set ADMIN_PASS_HASH (or ADMIN_PASS) to choose your own.\n`);
+      ADMIN_PASS_GENERATED = '';
+    } else {
+      console.log(`  Admin passcode :  (from ${ADMIN_SOURCE})\n`);
+    }
+  });
   if(ALLOW_OPEN_JOIN)
     console.log('  WARNING: ALLOW_OPEN_JOIN=1 — anyone can join any team with no passcode.');
   console.log('  Team codes     :  TEAM01 … TEAM17  (each team has its own passcode; see the admin console)');

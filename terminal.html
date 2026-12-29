@@ -524,8 +524,11 @@ function toast(m,bad){const t=document.getElementById('toast');t.textContent=m;
 
 async function api(p,b){
   try{
-    const r=await fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(b||{})});
+    // the seat token travels in a header, not in the URL or the JSON body
+    const body={...(b||{})}, headers={'Content-Type':'application/json'};
+    if(body.token){ headers['X-Seat-Token']=body.token; }
+    delete body.token;
+    const r=await fetch(p,{method:'POST',headers,body:JSON.stringify(body)});
     return await r.json();
   }catch(e){ return {ok:false, msg:'Connection lost, retrying…', offline:true}; }
 }
